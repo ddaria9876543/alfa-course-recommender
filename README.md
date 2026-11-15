@@ -156,7 +156,7 @@ docker compose ps
 
 #### 4.1. Подготовка дампа
 
-Поместите предоставленный организаторами файл `alfa_course_hackathon.backup` в корень проекта:
+Поместите файл `alfa_course_hackathon.backup` в корень проекта:
 
 ```text
 alfa-course-recommender/
