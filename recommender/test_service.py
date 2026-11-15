@@ -82,7 +82,7 @@ class TestRecommendationService(unittest.TestCase):
             )
 
     def test_invalid_top_k(self):
-        for invalid in (0, -1, 21, "5", True):
+        for invalid in (0, -1, 101, "5", True):
             with self.subTest(top_k=invalid):
                 with self.assertRaises(ValueError):
                     get_recommendations({}, top_k=invalid)

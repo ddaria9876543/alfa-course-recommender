@@ -1,26 +1,8 @@
+"""Демонстрационные предприниматели; реальные профили не раскрываются."""
 
 DEMO_USERS = [
-    {
-        "id": 1,
-        "name": "Анна",
-        "role": "Начинающий аналитик",
-        "skills": ["Excel", "SQL"],
-        "goal": "Изучить Python для анализа данных"
-    },
-    {
-        "id": 2,
-        "name": "Виктория",
-        "role": "Python-разработчик",
-        "skills": ["Python", "Git"],
-        "goal": "Освоить машинное обучение"
-    },
-    {
-        "id": 3,
-        "name": "Дарья",
-        "role": "Начинающий специалист",
-        "skills": ["Excel"],
-        "goal": "Изучить основы SQL"
-    }
+    {"id": 1, "name": "Новый предприниматель", "role": "Планирует открыть бизнес", "skills": [], "goal": "Запустить собственный бизнес"},
+    {"id": 2, "name": "Опытный предприниматель", "role": "Развивает малый бизнес", "skills": ["Маркетинг", "Продажи"], "goal": "Увеличить продажи"},
 ]
 
 
@@ -29,8 +11,4 @@ def get_demo_users():
 
 
 def get_user_by_id(user_id: int):
-    for user in DEMO_USERS:
-        if user["id"] == user_id:
-            return user
-
-    return None
+    return next((user for user in DEMO_USERS if user["id"] == user_id), None)

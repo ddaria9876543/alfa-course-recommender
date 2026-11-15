@@ -16,7 +16,9 @@ import {
   stepLabels,
 } from "../mock/data";
 
-const API_URL = "http://127.0.0.1:8001/api";
+const API_URL = import.meta.env.DEV
+  ? "http://127.0.0.1:8001/api"
+  : "/api";
 
 interface ApiRecommendation {
   material_id: string;

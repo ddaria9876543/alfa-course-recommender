@@ -164,6 +164,8 @@ SELECT
     COALESCE(industries, '') AS industries,
 
     CASE
+        WHEN material_type = 'course' AND cost IS NULL
+            THEN 'free'
         WHEN material_type = 'course' AND cost > 0
             THEN 'paid'
         ELSE 'unknown'
@@ -189,7 +191,8 @@ WHERE
     is_deleted = false
     AND settings_deleted = false
 
-    -- Исключаем закрытые материалы
+    -- Ограничиваем закрытые карточки. IsPublic относится только к Articles
+    -- и не определяет платность; НЕ используем его как признак оплаты.
     AND is_closed = false
     AND is_public = true
 

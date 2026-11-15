@@ -26,14 +26,16 @@ DB_NAME = os.getenv("POSTGRES_DB", "alfa_course")
 
 MIN_SIMILARITY = 0.08
 
-TITLE_INDUSTRY_BONUS = 0.08
-DESCRIPTION_INDUSTRY_BONUS = 0.03
-CATEGORY_BONUS = 0.01
-NORMALIZED_INDUSTRY_BONUS = 0.08
 
-FORMAT_BONUS = 0.15
-STAGE_BONUS = 0.08
-EXPERIENCE_BONUS = 0.08
+TITLE_INDUSTRY_BONUS = 0.04
+DESCRIPTION_INDUSTRY_BONUS = 0.015
+CATEGORY_BONUS = 0.005
+NORMALIZED_INDUSTRY_BONUS = 0.04
+
+FORMAT_BONUS = 0.02
+STAGE_BONUS = 0.025
+EXPERIENCE_BONUS = 0.025
+
 
 VALID_FORMATS = {"article", "course", "document"}
 
@@ -989,6 +991,54 @@ class ContentBasedRecommender:
                 ),
             })
 
+        # Если редактор переименовал стартовые статьи, не возвращаем
+        # пустую подборку: выбираем доступные карточки по темам.
+        if len(recommendations) < top_k:
+            for topic in ["Старт бизнеса", "Финансы и учет", "Маркетинг", "Продажи", "Клиенты"]:
+                for material in self.materials:
+                    if len(recommendations) >= top_k:
+                        break
+                    if material["material_id"] in used_ids:
+                        continue
+                    if material["material_type"] != "article":
+                        continue
+                    if not matches_topic(material.get("topics", ""), topic):
+                        continue
+                    used_ids.add(material["material_id"])
+                    recommendations.append({
+                        "material_id": material["material_id"],
+                        "material_type": material["material_type"],
+                        "title": material["title"],
+                        "url": material["url"],
+                        "payment_status": material["payment_status"],
+                        "topics": material.get("topics", ""),
+                        "industries": material.get("industries", ""),
+                        "similarity": None,
+                        "score": None,
+                        "reasons": [f"Стартовая подборка по теме: {topic}"],
+                        "next_step": "Укажите бизнес-задачу для более точного подбора",
+                    })
+        # Резерв на случай отсутствия подходящих тематических карточек.
+        if len(recommendations) < top_k:
+            for material in self.materials:
+                if len(recommendations) >= top_k:
+                    break
+                if material["material_id"] in used_ids:
+                    continue
+                used_ids.add(material["material_id"])
+                recommendations.append({
+                    "material_id": material["material_id"],
+                    "material_type": material["material_type"],
+                    "title": material["title"],
+                    "url": material["url"],
+                    "payment_status": material["payment_status"],
+                    "topics": material.get("topics", ""),
+                    "industries": material.get("industries", ""),
+                    "similarity": None,
+                    "score": None,
+                    "reasons": ["Стартовая подборка для нового предпринимателя"],
+                    "next_step": "Укажите бизнес-задачу для более точного подбора",
+                })
         return recommendations[:top_k]
 
     # --------------------------------------------------------
@@ -1003,6 +1053,9 @@ class ContentBasedRecommender:
 
         goal = normalize_text(profile.get("goal"))
         industry = normalize_text(profile.get("industry"))
+
+        if industry in ("салон красоты", "салоны красоты", "бьюти"):
+            industry = "красота"
         business_stage = normalize_text(
             profile.get("business_stage")
         )
@@ -1107,6 +1160,27 @@ class ContentBasedRecommender:
 
             scores[idx] += best_industry_bonus * confidence
 
+            # Снижаем рейтинг материалов,
+            # явно относящихся к другой отрасли.
+            title = normalize_text(material.get("title", ""))
+
+            if industry == "интернет-магазин":
+                if has_any(title, [
+                    "салон красоты",
+                    "парикмахер",
+                    "маникюр",
+                    "косметолог",
+                ]):
+                    scores[idx] -= 0.15 * confidence
+
+            elif industry == "красота":
+                if has_any(title, [
+                    "интернет-магазин",
+                    "маркетплейс",
+                    "пункт выдачи заказов",
+                ]):
+                    scores[idx] -= 0.15 * confidence
+
             if normalized_bonus > industry_bonus:
                 industry_reasons[idx] = normalized_reason
             elif industry_bonus > 0:
@@ -1180,6 +1254,42 @@ class ContentBasedRecommender:
             if material_format in preferred_formats:
                 scores[idx] += FORMAT_BONUS * confidence
 
+        # Персонализация не должна полностью
+        # переопределять текстовую релевантность.
+        max_personalization_bonus = 0.04
+
+        scores = np.minimum(
+            scores,
+            similarities + max_personalization_bonus,
+        )
+
+
+        # Штраф за явно чужую отрасль.
+        # Применяем после ограничения бонусов.
+        for idx, material in enumerate(self.materials):
+            if similarities[idx] < MIN_SIMILARITY:
+                continue
+
+            title = normalize_text(material.get("title", ""))
+
+            if industry == "интернет-магазин":
+                if any(phrase in title for phrase in [
+                    "салон",
+                    "парикмахер",
+                    "маникюр",
+                    "косметолог",
+                ]):
+                    scores[idx] -= 0.12
+
+            elif industry == "красота":
+                if any(phrase in title for phrase in [
+                    "интернет-магазин",
+                    "маркетплейс",
+                    "пункт выдачи заказов",
+                ]):
+                    scores[idx] -= 0.12
+
+
         # ----------------------------------------------------
         # ФИЛЬТРАЦИЯ КАНДИДАТОВ
         # ----------------------------------------------------
@@ -1209,12 +1319,11 @@ class ContentBasedRecommender:
                 material, goal
             )
 
-            if (
-                allowed_topics
-                and goal_intent != "taxes"
-                and not (topic_match or direct_match)
-            ):
-                continue
+            if allowed_topics and (topic_match or direct_match):
+                scores[idx] += 0.015 * min(
+                    1.0,
+                    similarity / 0.20,
+                )
 
 
             # Жестко исключаем только заведомо
