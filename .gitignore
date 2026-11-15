@@ -73,3 +73,11 @@ Thumbs.db
 backend_main_backup.py
 backend_main_local.py
 *.bak
+
+# Local recommender backups
+recommender/content_based_backup*.py
+recommender/content_based_v*.py
+
+# Generated QA results
+evaluation/qa_regression_before.csv
+evaluation/qa_regression_results.csv

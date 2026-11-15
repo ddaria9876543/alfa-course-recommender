@@ -13,7 +13,7 @@ from sklearn.metrics.pairwise import cosine_similarity
 
 # ============================================================
 # ALFA-COURSE | CONTENT-BASED RECOMMENDER
-# TF-IDF + персонализация + Cold Start
+# TF-IDF + intent-aware ranking + персонализация
 # ============================================================
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -23,11 +23,6 @@ DB_HOST = os.getenv("POSTGRES_HOST", "localhost")
 DB_PORT = int(os.getenv("POSTGRES_PORT", "5433"))
 DB_USER = os.getenv("POSTGRES_USER", "alfa_user")
 DB_NAME = os.getenv("POSTGRES_DB", "alfa_course")
-
-
-# ============================================================
-# ВЕСА РЕКОМЕНДАТЕЛЬНОЙ МОДЕЛИ
-# ============================================================
 
 MIN_SIMILARITY = 0.08
 
@@ -40,11 +35,7 @@ FORMAT_BONUS = 0.15
 STAGE_BONUS = 0.08
 EXPERIENCE_BONUS = 0.08
 
-VALID_FORMATS = {
-    "article",
-    "course",
-    "document",
-}
+VALID_FORMATS = {"article", "course", "document"}
 
 STAGE_TAGS = {
     "planning": "Старт бизнеса",
@@ -108,56 +99,17 @@ INDUSTRY_MAPPING = {
     },
 }
 
-STARTER_TOPICS = [
-    (
-        "Старт бизнеса",
-        "Как открыть бизнес и с чего начать",
-    ),
-    (
-        "Финансы и учет",
-        "Как вести финансы и контролировать расходы",
-    ),
-    (
-        "Маркетинг",
-        "Как продвигать бизнес и привлекать клиентов",
-    ),
-    (
-        "Продажи и переговоры",
-        "Как увеличить продажи и работать с клиентами",
-    ),
-    (
-        "Управление командой",
-        "Как управлять сотрудниками и командой",
-    ),
-]
-
 
 # ============================================================
-# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# НОРМАЛИЗАЦИЯ
 # ============================================================
 
 def normalize_text(value):
-    """Приводит текст к единому формату."""
-    return re.sub(
-        r"\s+",
-        " ",
-        str(value or "").lower(),
-    ).strip()
+    text = str(value or "").lower().replace("ё", "е")
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def normalize_preferred_formats(profile):
-    """
-    Возвращает множество предпочитаемых форматов.
-
-    Поддерживает новый параметр:
-        preferred_formats: ["article", "course"]
-
-    И старый:
-        preferred_format: "article"
-
-    Если оба параметра отсутствуют, возвращает пустое множество.
-    """
-
     profile = profile or {}
 
     values = profile.get("preferred_formats")
@@ -172,20 +124,13 @@ def normalize_preferred_formats(profile):
         return set()
 
     return {
-        normalized
+        normalize_text(value)
         for value in values
-        if (normalized := normalize_text(value)) in VALID_FORMATS
+        if normalize_text(value) in VALID_FORMATS
     }
 
 
 def contains_phrase(text, phrase):
-    """
-    Приблизительное сопоставление фраз с учётом окончаний.
-
-    Например:
-        салон красоты ~ салона красоты
-    """
-
     text = normalize_text(text)
     phrase = normalize_text(phrase)
 
@@ -206,17 +151,24 @@ def contains_phrase(text, phrase):
     return bool(re.search(pattern, text))
 
 
-def matches_category(metadata, categories):
-    """Проверяет совпадение категорий материала."""
+def has_any(text, fragments):
+    text = normalize_text(text)
 
+    return any(
+        normalize_text(fragment) in text
+        for fragment in fragments
+    )
+
+
+def matches_category(metadata, categories):
     if isinstance(metadata, (list, tuple, set)):
         values = metadata
     else:
         values = str(metadata or "").split(",")
 
     items = {
-        normalize_text(item)
-        for item in values
+        normalize_text(value)
+        for value in values
     }
 
     return any(
@@ -226,16 +178,10 @@ def matches_category(metadata, categories):
 
 
 def matches_topic(material_topics, topic):
-    """Проверяет совпадение тем материала."""
     return matches_category(material_topics, [topic])
 
 
 def get_normalized_industry_bonus(material, industry):
-    """Сопоставляет отрасль с нормализованными тегами."""
-
-    if not industry:
-        return 0.0, None
-
     normalized_industry = INDUSTRY_ALIASES.get(
         normalize_text(industry)
     )
@@ -243,11 +189,15 @@ def get_normalized_industry_bonus(material, industry):
     if not normalized_industry:
         return 0.0, None
 
-    material_industries = (
-        material.get("industry_tags") or []
-    )
+    industry_tags = material.get("industry_tags") or []
 
-    if normalized_industry in material_industries:
+    if isinstance(industry_tags, str):
+        industry_tags = industry_tags.split(",")
+
+    if any(
+        normalize_text(tag) == normalize_text(normalized_industry)
+        for tag in industry_tags
+    ):
         return (
             NORMALIZED_INDUSTRY_BONUS,
             "Материал соответствует вашей сфере бизнеса",
@@ -256,10 +206,28 @@ def get_normalized_industry_bonus(material, industry):
     return 0.0, None
 
 
-def get_goal_topics(goal: str) -> list[str]:
-    """Определяет подходящие темы для известных бизнес-целей."""
+# ============================================================
+# БИЗНЕС-ЦЕЛИ
+# ============================================================
 
+def is_coffee_goal(goal):
     goal = normalize_text(goal)
+
+    return (
+        "кофейн" in goal
+        or (
+            "кафе" in goal
+            and has_any(goal, ["откры", "запуст", "начат"])
+        )
+    )
+
+
+def get_goal_topics(goal: str) -> list[str]:
+    goal = normalize_text(goal)
+
+    # Составную цель не ограничиваем одной категорией.
+    if is_coffee_goal(goal):
+        return []
 
     if "налог" in goal:
         return [
@@ -268,8 +236,8 @@ def get_goal_topics(goal: str) -> list[str]:
             "Финансы",
         ]
 
-    if "повторн" in goal and (
-        "покуп" in goal or "продаж" in goal
+    if "повторн" in goal and has_any(
+        goal, ["покуп", "продаж"]
     ):
         return [
             "Продажи и переговоры",
@@ -278,7 +246,7 @@ def get_goal_topics(goal: str) -> list[str]:
             "Клиентский сервис",
         ]
 
-    if "продаж" in goal or "клиент" in goal:
+    if has_any(goal, ["продаж", "клиент"]):
         return [
             "Продажи и переговоры",
             "Продажи",
@@ -286,33 +254,32 @@ def get_goal_topics(goal: str) -> list[str]:
             "Клиентский сервис",
         ]
 
-    if "открыть" in goal or "запустить бизнес" in goal:
+    if has_any(goal, ["открыть", "запустить бизнес"]):
         return [
             "Старт бизнеса",
             "Первые шаги",
             "Регистрация бизнеса",
         ]
 
-    if "команд" in goal or "сотрудник" in goal:
+    if has_any(goal, ["команд", "сотрудник"]):
         return ["Управление командой"]
 
     return []
 
 
-def has_direct_goal_match(material: dict, goal: str) -> bool:
-    """Проверяет прямое совпадение цели с названием материала."""
-
+def has_direct_goal_match(material, goal):
     goal = normalize_text(goal)
-    title = normalize_text(material.get("title", ""))
+    title = normalize_text(material.get("title"))
 
     if "продаж" in goal:
-        return bool(
-            re.search(r"(?<!\w)продаж\w*", title)
-        )
+        return "продаж" in title
 
     return False
 
 
+# ============================================================
+# ПРЕДМЕТНЫЕ НАМЕРЕНИЯ
+# ============================================================
 
 INTENT_KEYWORDS = {
     "taxes": [
@@ -322,11 +289,12 @@ INTENT_KEYWORDS = {
         "аусн",
         "енс",
         "енп",
-        "страхов взнос",
+        "страхов",
         "декларац",
         "налогооблож",
         "фнс",
         "самозанят",
+        "патентн",
     ],
     "retention": [
         "повторн",
@@ -334,191 +302,433 @@ INTENT_KEYWORDS = {
         "лояльност",
         "вернуть клиент",
         "возврат клиент",
-        "клиентск",
         "рассылк",
         "crm",
     ],
     "product_returns": [
-        "возврат товар",
-        "возврат покуп",
-        "возврат продукц",
-        "возвратов",
-        "вернуть товар",
-        "вернуть покуп",
+        "возврат",
+        "невыкуп",
         "обмен товар",
-        "отказ от товар",
-        "политик возврат",
         "претензи",
         "бракован",
+        "качество товар",
     ],
     "inventory": [
         "склад",
-        "товарн учет",
-        "учет товар",
-        "учет остат",
-        "товарн остат",
+        "товарн",
+        "остат",
         "инвентаризац",
-        "списани товар",
-        "управлен запас",
-        "складск автоматизац",
-        "управлен закуп",
+        "списани",
+        "запас",
+        "оборачиваемост",
+        "ассортимент",
+        "закуп",
     ],
 }
 
 
-def detect_goal_intent(goal: str) -> str | None:
-    """Определяет предметное намерение пользователя."""
-
+def detect_goal_intent(goal):
     goal = normalize_text(goal)
 
-    if (
-        "возврат" in goal
-        or "вернуть товар" in goal
-    ) and any(
-        word in goal
-        for word in (
-            "товар",
-            "покуп",
-            "заказ",
-            "интернет магазин",
-        )
+    if "возврат" in goal and has_any(
+        goal, ["товар", "покуп", "заказ", "магазин"]
     ):
         return "product_returns"
 
-    if any(
-        word in goal
-        for word in (
+    if has_any(
+        goal,
+        [
             "склад",
             "инвентаризац",
             "товарн остат",
             "учет товар",
             "учет остат",
-        )
+        ],
     ):
         return "inventory"
 
-    if any(
-        word in goal
-        for word in (
-            "налог",
-            "налогооблож",
-            "усн",
-            "ндс",
-            "самозанят",
-        )
+    if has_any(
+        goal,
+        ["налог", "налогооблож", "усн", "ндс", "самозанят"],
     ):
         return "taxes"
 
-    if "повторн" in goal and (
-        "покуп" in goal or "продаж" in goal
+    if "повторн" in goal and has_any(
+        goal, ["покуп", "продаж"]
     ):
         return "retention"
 
     return None
 
 
-def get_intent_bonus(
-    material: dict,
-    intent: str | None,
-) -> float:
-    """Начисляет бонус за соответствие предмету запроса."""
-
+def get_intent_bonus(material, intent):
     if not intent:
         return 0.0
 
-    keywords = INTENT_KEYWORDS.get(intent, [])
+    title = normalize_text(material.get("title"))
+    description = normalize_text(material.get("description"))
 
-    title = normalize_text(
-        material.get("title") or ""
-    )
+    if intent == "taxes":
+        if has_any(
+            title,
+            [
+                "налог",
+                "усн",
+                "ндс",
+                "самозанят",
+                "страхов",
+                "патент",
+            ],
+        ):
+            return 0.15
 
-    description = normalize_text(
-        material.get("description") or ""
-    )
-
-    # Патент на изобретение не относится
-    # к налоговой патентной системе.
-    if intent == "taxes" and any(
-        word in title
-        for word in (
-            "изобретен",
-            "товарн знак",
-            "интеллектуальн собствен",
-        )
-    ):
-        return -0.20
-
-    # Для узких запросов по возвратам и складу
-    # совпадение в названии важнее общего TF-IDF.
-    if intent in ("product_returns", "inventory"):
-        if any(word in title for word in keywords):
+    if intent == "product_returns":
+        if has_any(title, ["возврат", "невыкуп"]):
             return 0.25
 
-        if any(word in description for word in keywords):
-            return 0.08
+    if intent == "inventory":
+        if has_any(
+            title,
+            [
+                "склад",
+                "инвентаризац",
+                "остат",
+                "списани",
+                "запас",
+                "оборачиваемост",
+                "abc-анализ",
+                "товарн знак",
+                "товарные знаки",
+            ],
+        ):
+            return 0.25
 
-        return 0.0
+    if intent == "retention":
+        if has_any(
+            title,
+            ["повторн", "лояльност", "удержан", "рассылк"],
+        ):
+            return 0.15
 
-    if any(word in title for word in keywords):
-        return 0.15
-
-    if any(word in description for word in keywords):
+    if has_any(
+        description,
+        INTENT_KEYWORDS.get(intent, []),
+    ):
         return 0.05
 
     return 0.0
 
-def is_intent_relevant(material: dict, intent: str | None) -> bool:
-    """
-    Проверяет предметную релевантность материала
-    для узких бизнес-запросов.
-    """
 
+# ============================================================
+# ЛОЖНЫЕ ТЕМАТИЧЕСКИЕ СОВПАДЕНИЯ
+# ============================================================
+
+def is_intent_relevant(material, intent):
     if not intent:
         return True
 
-    title = normalize_text(material.get("title") or "")
-    description = normalize_text(material.get("description") or "")
-    topics = normalize_text(material.get("topics") or "")
-    tags = normalize_text(material.get("tags") or "")
+    title = normalize_text(material.get("title"))
+
+    description = normalize_text(material.get("description"))
+    topics = normalize_text(material.get("topics"))
+    tags = normalize_text(material.get("tags"))
 
     text = " ".join([title, description, topics, tags])
 
-    # Исключаем очевидно нерелевантные темы.
-    if intent == "inventory":
-        if any(word in title for word in (
-            "налог", "страхов взнос", "увольнен",
-        )):
+    if intent == "product_returns":
+        if has_any(
+            title,
+            [
+                "налог",
+                "переплат",
+                "енс",
+                "страхов",
+                "возврат клиент",
+                "вернуть клиент",
+                "возвращать клиент",
+                "возвращать предоплату за услуги",
+                "возвращать предоплат",
+                "возврат предоплат",
+            ],
+        ):
             return False
+
+        return has_any(
+            text,
+            [
+                "возврат товар",
+                "возврат покуп",
+                "возврат заказ",
+                "возвратов",
+                "возвраты",
+                "невыкуп",
+                "претензи",
+                "бракован",
+                "качество товар",
+                "обмен товар",
+                "политика возврат",
+            ],
+        )
+
+    if intent == "inventory":
+        if has_any(
+            title,
+            [
+                "налог",
+                "страхов",
+                "увольнен",
+                "денежных средств",
+                "денежных",
+                "наличных",
+                "кассов",
+                "растамож",
+            ],
+        ):
+            return False
+
+        return has_any(
+            text,
+            [
+                "склад",
+                "инвентаризац",
+                "товарн",
+                "остат",
+                "запас",
+                "списани",
+                "закуп",
+                "оборачиваемост",
+                "ассортимент",
+            ],
+        )
 
     if intent == "taxes":
-        if any(word in title for word in (
-            "строительств", "увольнен", "товарн знак",
-            "изобретен",
-        )):
+        if has_any(
+            title,
+            [
+                "изобретен",
+                "товарн знак",
+                "интеллектуальн",
+                "увол",
+                "строительств",
+                "разрешение на",
+                "юридического адреса",
+                "сопроводительное письмо",
+                "честном знаке",
+                "административн штраф",
+                "расчетного счета",
+            ],
+        ):
             return False
 
-    if intent == "product_returns":
-        if any(word in title for word in (
-            "новогодн оформлен", "pop-up", "страхов взнос",
-        )):
-            return False
-
-    # Для прочих материалов проверяем
-    # наличие предметных терминов.
-    keywords = INTENT_KEYWORDS.get(intent, [])
-
-    if intent in ("inventory", "product_returns", "taxes"):
-        return any(keyword in text for keyword in keywords)
+        return has_any(
+            text,
+            [
+                "налог",
+                "усн",
+                "ндс",
+                "самозанят",
+                "налогооблож",
+                "страхов взнос",
+                "енс",
+                "фнс",
+                "декларац",
+                "патентн",
+            ],
+        )
 
     return True
 
+
+def topic_score_adjustment(material, goal, intent):
+    title = normalize_text(material.get("title"))
+    goal = normalize_text(goal)
+
+    score = 0.0
+
+    if intent == "product_returns":
+        if has_any(
+            title,
+            [
+                "налог",
+                "переплат",
+                "енс",
+                "возврат клиент",
+                "вернуть клиент",
+                "предоплат",
+            ],
+        ):
+            score -= 0.65
+
+        elif has_any(
+            title,
+            [
+                "возврат товар",
+                "возвраты",
+                "возвратов",
+                "невыкуп",
+                "политика возврат",
+            ],
+        ):
+            score += 0.32
+
+        elif has_any(
+            title,
+            ["реклам", "маркетинг", "pop-up", "эквайринг"],
+        ):
+            score -= 0.20
+
+    elif intent == "inventory":
+        if has_any(
+            title,
+            [
+                "склад",
+                "товарно-материальн",
+                "товарных",
+                "остат",
+                "запас",
+                "оборачиваемост",
+                "abc-анализ",
+                "инвентаризац",
+            ],
+        ):
+            score += 0.18
+
+        if has_any(
+            title,
+            [
+                "наличных",
+                "денежных средств",
+                "растамож",
+                "налог",
+                "кассов",
+                "в общепите",
+            ],
+        ):
+            score -= 0.65
+
+    elif intent == "taxes":
+        if has_any(
+            title,
+            [
+                "налог",
+                "усн",
+                "ндс",
+                "самозанят",
+                "страхов",
+                "налогооблож",
+            ],
+        ):
+            score += 0.16
+
+        if not is_intent_relevant(material, intent):
+            score -= 0.65
+
+    if has_any(
+        goal,
+        ["финанс", "сократить расход", "снизить расход"],
+    ):
+        if has_any(
+            title,
+            [
+                "расход",
+                "затрат",
+                "себестоим",
+                "учет",
+                "бюджет",
+                "финанс",
+                "издерж",
+                "бухуч",
+            ],
+        ):
+            score += 0.12
+
+        if has_any(
+            title,
+            ["госзакуп", "распределенная команда"],
+        ):
+            score -= 0.30
+
+    return score
+
+
 # ============================================================
-# ЗАГРУЗКА ДАННЫХ ИЗ POSTGRESQL
+# СОСТАВНОЙ ЗАПРОС: ОТКРЫТИЕ КОФЕЙНИ
+# ============================================================
+
+def coffee_material_group(material):
+    """
+    Определяет, какую часть запроса покрывает материал:
+    opening — запуск заведения;
+    marketing — привлечение клиентов;
+    other — прочее.
+    """
+
+    title = normalize_text(material.get("title"))
+    if has_any(
+        title,
+        [
+            "ozon",
+            "wildberries",
+            "маркетплейс",
+            "товарн знак",
+        ],
+    ):
+        return "other"
+
+    coffee_terms = [
+        "кофейн",
+        "кофе",
+        "кафе",
+        "общепит",
+        "ресторан",
+        "пекарн",
+    ]
+
+    opening_terms = [
+        "как открыть",
+        "открытие",
+        "франшиз",
+        "документы",
+        "хассп",
+        "требования",
+        "запуск",
+        "с нуля",
+    ]
+
+    marketing_terms = [
+        "привлеч",
+        "маркетинг",
+        "реклам",
+        "реферальн",
+        "продвижен",
+        "целевую аудитори",
+        "первых клиент",
+    ]
+
+    if has_any(title, coffee_terms):
+        return "opening"
+
+    if has_any(title, opening_terms):
+        return "opening"
+
+    if has_any(title, marketing_terms):
+        # Исключаем кадровое значение слова "привлечь".
+        if has_any(
+            title,
+            ["сотрудник", "ответственност", "персонал"],
+        ):
+            return "other"
+
+        return "marketing"
+
+    return "other"
+
+
+# ============================================================
+# ЗАГРУЗКА МАТЕРИАЛОВ ИЗ POSTGRESQL
 # ============================================================
 
 def load_materials():
-    """Загружает материалы из аналитических витрин PostgreSQL."""
-
     query = """
         SELECT
             m.material_id::text AS material_id,
@@ -544,8 +754,7 @@ def load_materials():
 
     if not password:
         raise RuntimeError(
-            "POSTGRES_PASSWORD не задан. "
-            "Проверьте .env или переменные окружения."
+            "POSTGRES_PASSWORD не задан. Проверьте .env."
         )
 
     try:
@@ -565,26 +774,16 @@ def load_materials():
 
     except psycopg.Error as exc:
         raise RuntimeError(
-            "Не удалось получить материалы из PostgreSQL. "
-            "Проверьте подключение и аналитические витрины."
+            "Не удалось загрузить материалы из PostgreSQL."
         ) from exc
 
     if not materials:
-        raise RuntimeError(
-            "Каталог материалов пуст"
-        )
+        raise RuntimeError("Каталог материалов пуст")
 
     return materials
 
 
 def prepare_materials(raw_materials):
-    """
-    Удаляет дубликаты и обрабатывает пропуски.
-
-    При отсутствии поискового текста формирует
-    его из доступных метаданных.
-    """
-
     cleaned = []
     seen_keys = set()
     seen_titles = set()
@@ -595,53 +794,44 @@ def prepare_materials(raw_materials):
             str(item.get("material_id") or "").strip(),
         )
 
-        title_norm = normalize_text(item.get("title"))
+        title = normalize_text(item.get("title"))
 
         if (
-            not title_norm
+            not title
             or key in seen_keys
-            or title_norm in seen_titles
+            or title in seen_titles
         ):
             continue
 
         seen_keys.add(key)
-        seen_titles.add(title_norm)
+        seen_titles.add(title)
 
         material = dict(item)
 
-        material["description"] = str(
-            material.get("description") or ""
-        ).strip()
-
-        material["topics"] = str(
-            material.get("topics") or ""
-        ).strip()
-
-        material["tags"] = str(
-            material.get("tags") or ""
-        ).strip()
-
-        material["industries"] = str(
-            material.get("industries") or ""
-        ).strip()
+        for field in (
+            "description",
+            "topics",
+            "tags",
+            "industries",
+        ):
+            material[field] = str(
+                material.get(field) or ""
+            ).strip()
 
         search_text = str(
             material.get("search_text") or ""
         ).strip()
 
         if not search_text or not material["description"]:
-            fallback_parts = [
-                material["title"],
-                material["description"],
-                material["topics"],
-                material["tags"],
-                material["industries"],
-            ]
-
             search_text = " ".join(
-                part
-                for part in fallback_parts
-                if part
+                str(material.get(field) or "")
+                for field in (
+                    "title",
+                    "description",
+                    "topics",
+                    "tags",
+                    "industries",
+                )
             )
 
         material["search_text"] = search_text
@@ -670,15 +860,11 @@ class ContentBasedRecommender:
         )
 
         texts = [
-            material["search_text"] or ""
+            material["search_text"]
             for material in self.materials
         ]
 
         self.matrix = self.vectorizer.fit_transform(texts)
-
-    # --------------------------------------------------------
-    # Отраслевая персонализация
-    # --------------------------------------------------------
 
     def get_industry_bonus(self, material, industry):
         industry = normalize_text(industry)
@@ -687,15 +873,13 @@ class ContentBasedRecommender:
         if not config:
             return 0.0, None
 
-        keywords = config["keywords"]
-
         if any(
             contains_phrase(material["title"], keyword)
-            for keyword in keywords
+            for keyword in config["keywords"]
         ):
             return (
                 TITLE_INDUSTRY_BONUS,
-                "Материал посвящён вашей сфере бизнеса",
+                "Материал посвящен вашей сфере бизнеса",
             )
 
         extended_text = " ".join([
@@ -706,7 +890,7 @@ class ContentBasedRecommender:
 
         if any(
             contains_phrase(extended_text, keyword)
-            for keyword in keywords
+            for keyword in config["keywords"]
         ):
             return (
                 DESCRIPTION_INDUSTRY_BONUS,
@@ -725,15 +909,10 @@ class ContentBasedRecommender:
         return 0.0, None
 
     # --------------------------------------------------------
-    # Cold Start
+    # COLD START
     # --------------------------------------------------------
 
     def recommend_cold_start(self, top_k=5):
-        """
-        Стартовая подборка для пользователя,
-        который ещё не указал бизнес-задачу.
-        """
-
         if top_k <= 0:
             return []
 
@@ -756,7 +935,7 @@ class ContentBasedRecommender:
             ),
             (
                 "Клиентский сервис",
-                "Где и как вести учёт клиентов",
+                "Где и как вести учет клиентов",
             ),
         ]
 
@@ -764,47 +943,32 @@ class ContentBasedRecommender:
 
         for material in self.materials:
             title = normalize_text(material["title"])
-
-            materials_by_title.setdefault(
-                title, []
-            ).append(material)
+            materials_by_title.setdefault(title, []).append(material)
 
         recommendations = []
-        used_materials = set()
+        used_ids = set()
 
         for topic, title in starter_materials:
             candidates = materials_by_title.get(
-                normalize_text(title),
-                [],
+                normalize_text(title), []
             )
 
             candidates = [
                 material
                 for material in candidates
                 if material["material_type"] == "article"
-                and matches_topic(
-                    material["topics"],
-                    topic,
-                )
+                and matches_topic(material["topics"], topic)
             ]
 
             if not candidates:
-                print(
-                    f"WARNING: Starter material not found: {title}"
-                )
                 continue
 
             material = candidates[0]
 
-            material_key = (
-                material["material_type"],
-                material["material_id"],
-            )
-
-            if material_key in used_materials:
+            if material["material_id"] in used_ids:
                 continue
 
-            used_materials.add(material_key)
+            used_ids.add(material["material_id"])
 
             recommendations.append({
                 "material_id": material["material_id"],
@@ -828,73 +992,91 @@ class ContentBasedRecommender:
         return recommendations[:top_k]
 
     # --------------------------------------------------------
-    # Персонализированное ранжирование
+    # ОСНОВНОЕ РАНЖИРОВАНИЕ
     # --------------------------------------------------------
 
     def recommend(self, profile, top_k=5):
-        """
-        Ранжирует материалы по бизнес-задаче и профилю.
-
-        Поддерживает:
-        - business goal;
-        - отрасль;
-        - стадию бизнеса;
-        - уровень опыта;
-        - несколько предпочитаемых форматов;
-        - старый параметр preferred_format.
-        """
-
         if top_k <= 0:
             return []
 
         profile = profile or {}
 
-        goal = normalize_text(
-            profile.get("goal")
-        )
-
-        industry = normalize_text(
-            profile.get("industry")
-        )
-
+        goal = normalize_text(profile.get("goal"))
+        industry = normalize_text(profile.get("industry"))
         business_stage = normalize_text(
             profile.get("business_stage")
         )
-
         experience = normalize_text(
             profile.get("experience")
         )
 
-        # Новый мультивыбор форматов.
-        preferred_formats = normalize_preferred_formats(
-            profile
-        )
-
+        preferred_formats = normalize_preferred_formats(profile)
         allowed_topics = get_goal_topics(goal)
         goal_intent = detect_goal_intent(goal)
+        coffee_goal = is_coffee_goal(goal)
 
-        # Cold Start
         if not goal:
-            return self.recommend_cold_start(
-                top_k=top_k
+            return self.recommend_cold_start(top_k)
+
+        # ----------------------------------------------------
+        # ТЕКСТОВОЕ СООТВЕТСТВИЕ TF-IDF
+        # ----------------------------------------------------
+
+        if coffee_goal:
+            # Вместо одного перегруженного запроса
+            # ищем два самостоятельных смысловых направления.
+            opening_query = (
+                "открыть кофейню кафе общепит "
+                "запуск заведения документы оборудование"
             )
 
-        # TF-IDF по тексту бизнес-задачи.
-        query_vector = self.vectorizer.transform(
-            [goal]
-        )
+            marketing_query = (
+                "привлечь первых клиентов "
+                "маркетинг реклама продвижение "
+                "реферальная программа"
+            )
 
-        similarities = cosine_similarity(
-            query_vector,
-            self.matrix,
-        ).ravel()
+            opening_similarity = cosine_similarity(
+                self.vectorizer.transform([opening_query]),
+                self.matrix,
+            ).ravel()
+
+            marketing_similarity = cosine_similarity(
+                self.vectorizer.transform([marketing_query]),
+                self.matrix,
+            ).ravel()
+
+            # Обе части имеют самостоятельную значимость.
+            similarities = np.maximum(
+                opening_similarity,
+                marketing_similarity,
+            )
+
+        else:
+            query_text = goal
+
+            if goal_intent == "product_returns":
+                query_text += (
+                    " возвраты товаров невыкупы "
+                    "причины возвратов покупателей"
+                )
+
+            elif goal_intent == "inventory":
+                query_text += (
+                    " склад товарные остатки "
+                    "инвентаризация запасы"
+                )
+
+            similarities = cosine_similarity(
+                self.vectorizer.transform([query_text]),
+                self.matrix,
+            ).ravel()
 
         scores = similarities.copy()
-
         industry_reasons = {}
 
         # ----------------------------------------------------
-        # Расчёт бонусов персонализации
+        # БОНУСЫ И ШТРАФЫ
         # ----------------------------------------------------
 
         for idx, material in enumerate(self.materials):
@@ -903,92 +1085,103 @@ class ContentBasedRecommender:
             if similarity < MIN_SIMILARITY:
                 continue
 
-            # Бонусы уменьшаются для материалов
-            # со слабым текстовым соответствием.
             confidence = min(
                 1.0,
                 similarity / 0.20,
             )
 
-            # Отрасль: совпадения в тексте.
             industry_bonus, industry_reason = (
-                self.get_industry_bonus(
-                    material,
-                    industry,
-                )
+                self.get_industry_bonus(material, industry)
             )
 
-            # Отрасль: нормализованные категории.
             normalized_bonus, normalized_reason = (
                 get_normalized_industry_bonus(
-                    material,
-                    industry,
+                    material, industry
                 )
             )
 
-            # Отраслевые бонусы не суммируем.
             best_industry_bonus = max(
                 industry_bonus,
                 normalized_bonus,
             )
 
-            scores[idx] += (
-                best_industry_bonus * confidence
-            )
+            scores[idx] += best_industry_bonus * confidence
 
             if normalized_bonus > industry_bonus:
                 industry_reasons[idx] = normalized_reason
             elif industry_bonus > 0:
                 industry_reasons[idx] = industry_reason
 
-            # Намерение пользователя.
-            intent_bonus = get_intent_bonus(
-                material,
-                goal_intent,
+            scores[idx] += (
+                get_intent_bonus(material, goal_intent)
+                * confidence
             )
 
-            scores[idx] += intent_bonus * confidence
-                        # Штрафуем материалы, явно не относящиеся
-            # к предметной области запроса.
-            if goal_intent and not is_intent_relevant(
-                material,
-                goal_intent,
+            scores[idx] += (
+                topic_score_adjustment(
+                    material, goal, goal_intent
+                )
+                * confidence
+            )
+
+            # Узкие цели: сначала предметная релевантность.
+            if (
+                goal_intent
+                and not is_intent_relevant(
+                    material, goal_intent
+                )
             ):
-                scores[idx] -= 0.12 * confidence
+                scores[idx] -= 0.35 * confidence
+
+            # Дополнительная обработка открытия кофейни.
+            if coffee_goal:
+                group = coffee_material_group(material)
+
+                if group == "opening":
+                    scores[idx] += (
+                        0.12
+                        + 0.18 * float(opening_similarity[idx])
+                    ) * confidence
+
+                elif group == "marketing":
+                    scores[idx] += (
+                        0.10
+                        + 0.15 * float(marketing_similarity[idx])
+                    ) * confidence
+
+                else:
+                    scores[idx] -= 0.12 * confidence
 
             # Стадия бизнеса.
             stage_tag = STAGE_TAGS.get(business_stage)
 
-            if stage_tag and matches_category(
-                material.get("tags", ""),
-                [stage_tag],
+            if (
+                stage_tag
+                and matches_category(
+                    material.get("tags", ""),
+                    [stage_tag],
+                )
             ):
                 scores[idx] += STAGE_BONUS * confidence
 
-            # Уровень опыта.
+            # Опыт.
             if (
                 experience
                 and material.get("audience_experience")
                 == experience
             ):
-                scores[idx] += (
-                    EXPERIENCE_BONUS * confidence
-                )
+                scores[idx] += EXPERIENCE_BONUS * confidence
 
-            # Несколько предпочитаемых форматов.
-            # Один бонус, если формат материала
-            # входит в выбранное множество.
+            # Предпочтительный формат.
             material_format = normalize_text(
                 material["material_type"]
             )
 
             if material_format in preferred_formats:
-                scores[idx] += (
-                    FORMAT_BONUS * confidence
-                )
+                scores[idx] += FORMAT_BONUS * confidence
 
         # ----------------------------------------------------
-        # Сортировка по итоговому score
+        # ФИЛЬТРАЦИЯ КАНДИДАТОВ
         # ----------------------------------------------------
 
         ranked_indices = np.argsort(
@@ -996,13 +1189,10 @@ class ContentBasedRecommender:
             kind="stable",
         )
 
-        recommendations = []
+        eligible_indices = []
 
-        for idx in ranked_indices:
-            if len(recommendations) >= top_k:
-                break
-
-            idx = int(idx)
+        for raw_idx in ranked_indices:
+            idx = int(raw_idx)
             similarity = float(similarities[idx])
 
             if similarity < MIN_SIMILARITY:
@@ -1010,36 +1200,140 @@ class ContentBasedRecommender:
 
             material = self.materials[idx]
 
-            # Тематический отбор.
             topic_match = any(
-                matches_topic(
-                    material["topics"],
-                    topic,
-                )
+                matches_topic(material["topics"], topic)
                 for topic in allowed_topics
             )
 
             direct_match = has_direct_goal_match(
-                material,
-                goal,
+                material, goal
             )
 
-            if allowed_topics and not (
-                topic_match or direct_match
+            if (
+                allowed_topics
+                and goal_intent != "taxes"
+                and not (topic_match or direct_match)
             ):
                 continue
+
+
+            # Жестко исключаем только заведомо
+            # ложные совпадения по узким запросам.
+            title = normalize_text(material.get("title"))
+
+            if goal_intent == "product_returns":
+                if has_any(
+                    title,
+                    [
+                        "налог",
+                        "переплат",
+                        "енс",
+                        "возврат клиент",
+                        "вернуть клиент",
+                        "предоплату за услуги",
+                    ],
+                ):
+                    continue
+
+
+            if goal_intent == "inventory":
+                # Исключаем статьи о регистрации товарных знаков.
+                # Они не относятся к складскому учёту.
+                if "товарн" in title and "знак" in title:
+                    continue
+
+                if not is_intent_relevant(material, goal_intent):
+                    continue
+
+
+            if goal_intent == "taxes":
+                if not is_intent_relevant(
+                    material, goal_intent
+                ):
+                    continue
+
+            eligible_indices.append(idx)
+
+        # ----------------------------------------------------
+        # БАЛАНС ДВУХ ЦЕЛЕЙ ДЛЯ КОФЕЙНИ
+        # ----------------------------------------------------
+
+        if coffee_goal:
+            opening_indices = [
+                idx
+                for idx in eligible_indices
+                if coffee_material_group(
+                    self.materials[idx]
+                ) == "opening"
+            ]
+
+            marketing_indices = [
+                idx
+                for idx in eligible_indices
+                if coffee_material_group(
+                    self.materials[idx]
+                ) == "marketing"
+            ]
+
+            # Для Top-10 стремимся показать примерно
+            # половину материалов про открытие,
+            # половину — про привлечение клиентов.
+            opening_target = (top_k + 1) // 2
+            marketing_target = top_k - opening_target
+
+            opening_selected = opening_indices[:opening_target]
+            marketing_selected = marketing_indices[:marketing_target]
+
+            selected_indices = []
+            used_indices = set()
+
+            # Чередуем две части бизнес-задачи.
+            max_length = max(
+                len(opening_selected),
+                len(marketing_selected),
+            )
+
+            for position in range(max_length):
+                for group in (
+                    opening_selected,
+                    marketing_selected,
+                ):
+                    if position < len(group):
+                        idx = group[position]
+
+                        if idx not in used_indices:
+                            selected_indices.append(idx)
+                            used_indices.add(idx)
+
+            # Если в каталоге мало материалов одной
+            # группы, дополняем обычным рейтингом.
+            for idx in eligible_indices:
+                if len(selected_indices) >= top_k:
+                    break
+
+                if idx not in used_indices:
+                    selected_indices.append(idx)
+                    used_indices.add(idx)
+
+        else:
+            selected_indices = eligible_indices[:top_k]
+
+        # ----------------------------------------------------
+        # ФОРМИРОВАНИЕ ОТВЕТА
+        # ----------------------------------------------------
+
+        recommendations = []
+
+        for idx in selected_indices[:top_k]:
+            material = self.materials[idx]
 
             reasons = [
                 "Материал связан с вашей бизнес-задачей"
             ]
 
-            # Объяснение отраслевой персонализации.
             if idx in industry_reasons:
-                reasons.append(
-                    industry_reasons[idx]
-                )
+                reasons.append(industry_reasons[idx])
 
-            # Объяснение формата.
             material_format = normalize_text(
                 material["material_type"]
             )
@@ -1049,28 +1343,40 @@ class ContentBasedRecommender:
                     "Соответствует предпочитаемому формату"
                 )
 
-            # Объяснение стадии.
-            stage_tag = STAGE_TAGS.get(
-                business_stage
-            )
+            stage_tag = STAGE_TAGS.get(business_stage)
 
-            if stage_tag and matches_category(
-                material.get("tags", ""),
-                [stage_tag],
+            if (
+                stage_tag
+                and matches_category(
+                    material.get("tags", ""),
+                    [stage_tag],
+                )
             ):
                 reasons.append(
                     "Учитывает стадию вашего бизнеса"
                 )
 
-            # Объяснение уровня опыта.
             if (
                 experience
                 and material.get("audience_experience")
                 == experience
             ):
                 reasons.append(
-                    "Курс соответствует вашему уровню опыта"
+                    "Соответствует вашему уровню опыта"
                 )
+
+            if coffee_goal:
+                group = coffee_material_group(material)
+
+                if group == "opening":
+                    reasons.append(
+                        "Помогает разобраться с открытием бизнеса"
+                    )
+
+                elif group == "marketing":
+                    reasons.append(
+                        "Помогает привлекать первых клиентов"
+                    )
 
             recommendations.append({
                 "material_id": material["material_id"],
@@ -1082,19 +1388,19 @@ class ContentBasedRecommender:
                 "audience_experience": material.get(
                     "audience_experience"
                 ),
-                "url": material["url"],
-                "payment_status": material["payment_status"],
+                "url": material.get("url"),
+                "payment_status": material.get(
+                    "payment_status"
+                ),
                 "topics": material.get("topics", ""),
                 "industries": material.get(
                     "industries", ""
                 ),
                 "similarity": round(
-                    similarity,
-                    4,
+                    float(similarities[idx]), 4
                 ),
                 "score": round(
-                    float(scores[idx]),
-                    4,
+                    float(scores[idx]), 4
                 ),
                 "reasons": reasons,
                 "next_step": (
@@ -1107,11 +1413,10 @@ class ContentBasedRecommender:
 
 
 # ============================================================
-# РУЧНОЕ ТЕСТИРОВАНИЕ
+# РУЧНАЯ ПРОВЕРКА
 # ============================================================
 
 if __name__ == "__main__":
-
     print("Loading materials from PostgreSQL...")
 
     materials = load_materials()
@@ -1119,78 +1424,52 @@ if __name__ == "__main__":
     print(f"Loaded {len(materials)} materials")
     print("Building TF-IDF index...")
 
-    recommender = ContentBasedRecommender(
-        materials
-    )
+    recommender = ContentBasedRecommender(materials)
 
     test_profiles = [
         {
-            "name": "Несколько форматов",
-            "profile": {
-                "goal": "Увеличить продажи",
-                "industry": "розница",
-                "business_stage": "running",
-                "experience": "beginner",
-                "preferred_formats": [
-                    "article",
-                    "course",
-                ],
-            },
+            "goal": "Увеличить продажи",
+            "industry": "розница",
+            "preferred_formats": ["course"],
         },
         {
-            "name": "Один формат",
-            "profile": {
-                "goal": "Увеличить продажи",
-                "preferred_formats": [
-                    "course",
-                ],
-            },
+            "goal": (
+                "Хочу открыть небольшую кофейню "
+                "и привлечь первых клиентов"
+            ),
+            "industry": "кафе",
         },
         {
-            "name": "Старый параметр формата",
-            "profile": {
-                "goal": "Увеличить продажи",
-                "preferred_format": "article",
-            },
+            "goal": (
+                "Как сократить количество возвратов "
+                "товаров в интернет-магазине?"
+            ),
+            "industry": "интернет-магазин",
         },
         {
-            "name": "Без предпочтений",
-            "profile": {
-                "goal": "Увеличить продажи",
-            },
+            "goal": (
+                "Как автоматизировать учет товаров "
+                "и уменьшить ошибки на складе?"
+            ),
+            "industry": "розница",
         },
     ]
 
-    for test in test_profiles:
+    for profile in test_profiles:
         print("\n" + "=" * 60)
-        print(test["name"].upper())
+        print(profile["goal"])
         print("=" * 60)
 
         recommendations = recommender.recommend(
-            test["profile"],
-            top_k=5,
+            profile,
+            top_k=10,
         )
-
-        if not recommendations:
-            print("Подходящие материалы не найдены")
-            continue
 
         for position, item in enumerate(
             recommendations,
             start=1,
         ):
             print(
-                f"{position}. {item['title']}"
-            )
-            print(
-                f"   Type: {item['material_type']}"
-            )
-            print(
-                f"   Similarity: {item['similarity']}"
-            )
-            print(
-                f"   Score: {item['score']}"
-            )
-            print(
-                f"   Reasons: {'; '.join(item['reasons'])}"
+                f"{position}. {item['title']} "
+                f"({item['material_type']})"
             )
