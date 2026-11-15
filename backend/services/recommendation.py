@@ -28,7 +28,34 @@ CANDIDATE_POOL_SIZE = 100
 
 # Максимальное количество рекомендаций на одну цель.
 MAX_RECOMMENDATIONS = 30
+ALFA_COURSE_BASE_URL = "https://kurs.alfabank.ru"
 
+MATERIAL_URL_PATHS = {
+    "article": "articles",
+    "course": "courses",
+    "document": "documents",
+}
+
+
+def build_material_url(material):
+    slug = str(material.get("slug") or "").strip()
+
+    if not slug:
+        return None
+
+    if slug.startswith(("https://", "http://")):
+        return slug
+
+    material_type = str(
+        material.get("material_type") or ""
+    ).lower()
+
+    path = MATERIAL_URL_PATHS.get(material_type)
+
+    if not path:
+        return None
+
+    return f"{ALFA_COURSE_BASE_URL}/{path}/{slug.strip('/')}/"
 # Первые три материала выбираются персонализированной логикой.
 PERSONALIZED_TOP_K = 3
 
@@ -137,6 +164,36 @@ def _select_recommendations(candidates, profile):
         profile=profile,
         top_k=PERSONALIZED_TOP_K,
     )
+        # Учитываем предпочтительный формат в первых рекомендациях.
+    preferred_formats = set(
+        profile.get("preferred_formats") or []
+    )
+
+    if preferred_formats and primary:
+        preferred_candidates = [
+            item
+            for item in candidates
+            if item.get("material_type") in preferred_formats
+            and float(item.get("similarity") or 0) >= 0.10
+        ]
+
+        preferred_candidates.sort(
+            key=lambda item: float(item.get("score") or 0),
+            reverse=True,
+        )
+
+        has_preferred = any(
+            item.get("material_type") in preferred_formats
+            for item in primary
+        )
+
+        if preferred_candidates and not has_preferred:
+            best_preferred = preferred_candidates[0]
+
+            primary = primary[:PERSONALIZED_TOP_K - 1] + [
+                best_preferred
+            ]
+
 
     selected = []
     selected_ids = set()
@@ -260,7 +317,7 @@ def _build_route(
                 "material_id": material_id,
                 "title": material["title"],
                 "material_type": material["material_type"],
-                "url": material.get("slug"),
+                "url": build_material_url(material),
                 "score": max(
                     0.0,
                     min(1.0, score),

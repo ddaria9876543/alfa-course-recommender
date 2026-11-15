@@ -36,9 +36,9 @@ DESCRIPTION_INDUSTRY_BONUS = 0.03
 CATEGORY_BONUS = 0.01
 NORMALIZED_INDUSTRY_BONUS = 0.08
 
-FORMAT_BONUS = 0.025
-STAGE_BONUS = 0.05
-EXPERIENCE_BONUS = 0.06
+FORMAT_BONUS = 0.15
+STAGE_BONUS = 0.08
+EXPERIENCE_BONUS = 0.08
 
 VALID_FORMATS = {
     "article",
@@ -313,6 +313,7 @@ def has_direct_goal_match(material: dict, goal: str) -> bool:
     return False
 
 
+
 INTENT_KEYWORDS = {
     "taxes": [
         "налог",
@@ -321,10 +322,11 @@ INTENT_KEYWORDS = {
         "аусн",
         "енс",
         "енп",
-        "взнос",
+        "страхов взнос",
         "декларац",
         "налогооблож",
         "фнс",
+        "самозанят",
     ],
     "retention": [
         "повторн",
@@ -336,15 +338,75 @@ INTENT_KEYWORDS = {
         "рассылк",
         "crm",
     ],
+    "product_returns": [
+        "возврат товар",
+        "возврат покуп",
+        "возврат продукц",
+        "возвратов",
+        "вернуть товар",
+        "вернуть покуп",
+        "обмен товар",
+        "отказ от товар",
+        "политик возврат",
+        "претензи",
+        "бракован",
+    ],
+    "inventory": [
+        "склад",
+        "товарн учет",
+        "учет товар",
+        "учет остат",
+        "товарн остат",
+        "инвентаризац",
+        "списани товар",
+        "управлен запас",
+        "складск автоматизац",
+        "управлен закуп",
+    ],
 }
 
 
 def detect_goal_intent(goal: str) -> str | None:
-    """Определяет уточнённое намерение пользователя."""
+    """Определяет предметное намерение пользователя."""
 
     goal = normalize_text(goal)
 
-    if "налог" in goal:
+    if (
+        "возврат" in goal
+        or "вернуть товар" in goal
+    ) and any(
+        word in goal
+        for word in (
+            "товар",
+            "покуп",
+            "заказ",
+            "интернет магазин",
+        )
+    ):
+        return "product_returns"
+
+    if any(
+        word in goal
+        for word in (
+            "склад",
+            "инвентаризац",
+            "товарн остат",
+            "учет товар",
+            "учет остат",
+        )
+    ):
+        return "inventory"
+
+    if any(
+        word in goal
+        for word in (
+            "налог",
+            "налогооблож",
+            "усн",
+            "ндс",
+            "самозанят",
+        )
+    ):
         return "taxes"
 
     if "повторн" in goal and (
@@ -355,25 +417,100 @@ def detect_goal_intent(goal: str) -> str | None:
     return None
 
 
-def get_intent_bonus(material: dict, intent: str | None) -> float:
-    """Начисляет бонус за совпадение с намерением."""
+def get_intent_bonus(
+    material: dict,
+    intent: str | None,
+) -> float:
+    """Начисляет бонус за соответствие предмету запроса."""
 
     if not intent:
         return 0.0
 
     keywords = INTENT_KEYWORDS.get(intent, [])
 
-    title = normalize_text(material["title"])
-    description = normalize_text(material["description"])
+    title = normalize_text(
+        material.get("title") or ""
+    )
 
-    if any(keyword in title for keyword in keywords):
+    description = normalize_text(
+        material.get("description") or ""
+    )
+
+    # Патент на изобретение не относится
+    # к налоговой патентной системе.
+    if intent == "taxes" and any(
+        word in title
+        for word in (
+            "изобретен",
+            "товарн знак",
+            "интеллектуальн собствен",
+        )
+    ):
+        return -0.20
+
+    # Для узких запросов по возвратам и складу
+    # совпадение в названии важнее общего TF-IDF.
+    if intent in ("product_returns", "inventory"):
+        if any(word in title for word in keywords):
+            return 0.25
+
+        if any(word in description for word in keywords):
+            return 0.08
+
+        return 0.0
+
+    if any(word in title for word in keywords):
         return 0.15
 
-    if any(keyword in description for keyword in keywords):
+    if any(word in description for word in keywords):
         return 0.05
 
     return 0.0
 
+def is_intent_relevant(material: dict, intent: str | None) -> bool:
+    """
+    Проверяет предметную релевантность материала
+    для узких бизнес-запросов.
+    """
+
+    if not intent:
+        return True
+
+    title = normalize_text(material.get("title") or "")
+    description = normalize_text(material.get("description") or "")
+    topics = normalize_text(material.get("topics") or "")
+    tags = normalize_text(material.get("tags") or "")
+
+    text = " ".join([title, description, topics, tags])
+
+    # Исключаем очевидно нерелевантные темы.
+    if intent == "inventory":
+        if any(word in title for word in (
+            "налог", "страхов взнос", "увольнен",
+        )):
+            return False
+
+    if intent == "taxes":
+        if any(word in title for word in (
+            "строительств", "увольнен", "товарн знак",
+            "изобретен",
+        )):
+            return False
+
+    if intent == "product_returns":
+        if any(word in title for word in (
+            "новогодн оформлен", "pop-up", "страхов взнос",
+        )):
+            return False
+
+    # Для прочих материалов проверяем
+    # наличие предметных терминов.
+    keywords = INTENT_KEYWORDS.get(intent, [])
+
+    if intent in ("inventory", "product_returns", "taxes"):
+        return any(keyword in text for keyword in keywords)
+
+    return True
 
 # ============================================================
 # ЗАГРУЗКА ДАННЫХ ИЗ POSTGRESQL
@@ -811,6 +948,13 @@ class ContentBasedRecommender:
             )
 
             scores[idx] += intent_bonus * confidence
+                        # Штрафуем материалы, явно не относящиеся
+            # к предметной области запроса.
+            if goal_intent and not is_intent_relevant(
+                material,
+                goal_intent,
+            ):
+                scores[idx] -= 0.12 * confidence
 
             # Стадия бизнеса.
             stage_tag = STAGE_TAGS.get(business_stage)

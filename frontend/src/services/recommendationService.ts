@@ -16,7 +16,7 @@ import {
   stepLabels,
 } from "../mock/data";
 
-const API_URL = "http://127.0.0.1:8001/api";
+const API_URL = "http://127.0.0.1:8000/api";
 
 interface ApiRecommendation {
   material_id: string;
@@ -151,7 +151,7 @@ async function convertApiRoute(
             topics: parseValues(details?.topics),
             tags: parseValues(details?.tags),
             url: getValidUrl(
-              details?.url || item.url,
+              item.url || details?.url,
             ),
           };
 
